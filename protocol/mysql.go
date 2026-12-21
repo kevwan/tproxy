@@ -302,11 +302,6 @@ func (mysql *mysqlInterop) Dump(r io.Reader, source string, id int, quiet bool) 
 	buffer := make([]byte, bufferSize)
 	for {
 		n, err := r.Read(buffer)
-		if err != nil && err != io.EOF {
-			display.PrintlnWithTime("Unable to read data: %v", err)
-			break
-		}
-
 		if n > 0 && !quiet {
 			data := buffer[:n]
 			if source == "CLIENT" {
@@ -314,6 +309,12 @@ func (mysql *mysqlInterop) Dump(r io.Reader, source string, id int, quiet bool) 
 			} else {
 				mysql.dumpServer(r, id, quiet, data)
 			}
+		}
+		if err != nil {
+			if err != io.EOF {
+				display.PrintfWithTime("Unable to read data: %v\n", err)
+			}
+			return
 		}
 	}
 }

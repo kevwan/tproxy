@@ -3,89 +3,65 @@ package main
 import (
 	"io"
 	"net"
-	"runtime"
-	"strconv"
+	"sync"
 	"testing"
-	"time"
+	"testing/synctest"
 )
 
-// pickFreePort grabs an ephemeral port that is very likely still free.
-func pickFreePort(t *testing.T) int {
-	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("pick port: %v", err)
+// Each test owns both endpoints. synctest also waits for the dump goroutines
+// spawned by the handlers, so a missing pipe close fails as a deadlock.
+func TestConnectionGoroutinesAreReleased(t *testing.T) {
+	for _, proto := range []string{"default", "redis", "mysql", "mqtt"} {
+		t.Run(proto, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				previousSettings, previousStat := settings, stat
+				settings, stat = Settings{Protocol: proto, Quiet: true}, NilPrinter{}
+				defer func() { settings, stat = previousSettings, previousStat }()
+
+				client, front := net.Pipe()
+				back, server := net.Pipe()
+				c := NewPairedConnection(1, front)
+				c.svrConn = back
+
+				var handlers sync.WaitGroup
+				handlers.Go(c.handleClientMessage)
+				handlers.Go(c.handleServerMessage)
+				defer handlers.Wait()
+				defer server.Close()
+				defer client.Close()
+
+				if proto == "default" {
+					checkForwarded(t, client, server)
+					checkForwarded(t, server, client)
+				}
+				synctest.Wait()
+				if err := client.Close(); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := server.Read(make([]byte, 1)); err != io.EOF {
+					t.Fatalf("server read after client close = %v, want EOF", err)
+				}
+			})
+		})
 	}
-	defer l.Close()
-	return l.Addr().(*net.TCPAddr).Port
 }
 
-// TestConnectionGoroutinesAreReleased verifies that per-connection goroutines
-// are released once a proxied connection closes.
-//
-// handleClientMessage and handleServerMessage each create an io.Pipe, hand its
-// writer to the copy path and start a protocol-dump goroutine reading from the
-// pipe. The reader only observes EOF when the writer is closed, so without
-// closing it the dump goroutines stay blocked on r.Read forever: two leaked
-// goroutines per proxied connection.
-func TestConnectionGoroutinesAreReleased(t *testing.T) {
-	backend, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("backend listen: %v", err)
-	}
-	defer backend.Close()
+func checkForwarded(t *testing.T, from, to net.Conn) {
+	t.Helper()
+	const msg = "hello"
+	errc := make(chan error, 1)
 	go func() {
-		for {
-			c, err := backend.Accept()
-			if err != nil {
-				return
-			}
-			go func(c net.Conn) {
-				defer c.Close()
-				_, _ = io.Copy(c, c) // echo
-			}(c)
-		}
+		_, err := io.WriteString(from, msg)
+		errc <- err
 	}()
-
-	settings = Settings{
-		Remote:    backend.Addr().String(),
-		LocalHost: "127.0.0.1",
-		LocalPort: pickFreePort(t),
+	buf := make([]byte, len(msg))
+	if _, err := io.ReadFull(to, buf); err != nil {
+		t.Fatal(err)
 	}
-	go func() { _ = startListener() }()
-	time.Sleep(300 * time.Millisecond)
-
-	baseline := runtime.NumGoroutine()
-
-	const connections = 5
-	for i := 0; i < connections; i++ {
-		conn, err := net.Dial("tcp",
-			net.JoinHostPort(settings.LocalHost, strconv.Itoa(settings.LocalPort)))
-		if err != nil {
-			t.Fatalf("dial %d: %v", i, err)
-		}
-		if _, err := conn.Write([]byte("hello")); err != nil {
-			t.Fatalf("write %d: %v", i, err)
-		}
-		if _, err := io.ReadFull(conn, make([]byte, 5)); err != nil {
-			t.Fatalf("read %d: %v", i, err)
-		}
-		_ = conn.Close()
+	if err := <-errc; err != nil {
+		t.Fatal(err)
 	}
-
-	// Give the proxy time to observe the closes and retire per-connection work.
-	var current int
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		time.Sleep(200 * time.Millisecond)
-		current = runtime.NumGoroutine()
-		if current <= baseline+2 {
-			break
-		}
-	}
-
-	t.Logf("goroutines baseline=%d after=%d connections=%d", baseline, current, connections)
-	if current > baseline+2 {
-		t.Fatalf("per-connection goroutines leaked: baseline=%d after=%d", baseline, current)
+	if string(buf) != msg {
+		t.Fatalf("forwarded %q, want %q", buf, msg)
 	}
 }
