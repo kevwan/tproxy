@@ -17,13 +17,19 @@ func (red *redisInterop) Dump(r io.Reader, source string, id int, quiet bool) {
 	buf := bufio.NewReader(r)
 	for {
 		// read raw data
-		line, _, _ := buf.ReadLine()
+		line, _, err := buf.ReadLine()
+		if err != nil {
+			return
+		}
 		lineStr := string(line)
 		if source != "SERVER" && strings.HasPrefix(lineStr, "*") {
 			cmdCount, _ := strconv.Atoi(strings.TrimLeft(lineStr, "*"))
 			var sb strings.Builder
 			for j := 0; j < cmdCount*2; j++ {
-				c, _, _ := buf.ReadLine()
+				c, _, err := buf.ReadLine()
+				if err != nil {
+					return
+				}
 				if j&1 == 0 { // skip param length
 					continue
 				}
