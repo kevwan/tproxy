@@ -70,7 +70,7 @@ func (g *grpcExplainer) explainFields(b []byte, builder *strings.Builder, depth 
 				return false
 			}
 			var buf strings.Builder
-			if g.explainFields(b[1:n], &buf, depth+1) {
+			if g.explainFields(v, &buf, depth+1) {
 				write(builder, fmt.Sprintf("#%d:\n", num), depth)
 				builder.WriteString(buf.String())
 			} else {
