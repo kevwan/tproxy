@@ -70,7 +70,7 @@ func TestDatabaseDumpClosesWithPipe(t *testing.T) {
 }
 
 func TestMongoProtocolNames(t *testing.T) {
-	for _, name := range []string{mongoProtocol, "mongodb"} {
+	for _, name := range []string{mongoProtocol, mongoDBProtocol} {
 		parser := CreateInterop(name)
 		if _, ok := parser.(*mongoInterop); !ok {
 			t.Errorf("protocol %q selected %T", name, parser)

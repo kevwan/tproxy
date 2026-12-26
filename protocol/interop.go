@@ -12,14 +12,15 @@ const (
 	ServerSide = "SERVER"
 	ClientSide = "CLIENT"
 
-	bufferSize    = 1 << 20
-	grpcProtocol  = "grpc"
-	http2Protocol = "http2"
-	redisProtocol = "redis"
-	mongoProtocol = "mongo"
-	mqttProtocol  = "mqtt"
-	mysqlProtocol = "mysql"
-	textProtocol  = "text"
+	bufferSize      = 1 << 20
+	grpcProtocol    = "grpc"
+	http2Protocol   = "http2"
+	redisProtocol   = "redis"
+	mongoProtocol   = "mongo"
+	mongoDBProtocol = "mongodb"
+	mqttProtocol    = "mqtt"
+	mysqlProtocol   = "mysql"
+	textProtocol    = "text"
 )
 
 var interop defaultInterop
@@ -43,7 +44,7 @@ func CreateInterop(protocol string) Interop {
 		}
 	case redisProtocol:
 		return new(redisInterop)
-	case mongoProtocol, "mongodb":
+	case mongoProtocol, mongoDBProtocol:
 		return new(mongoInterop)
 	case mqttProtocol:
 		return new(mqttInterop)
