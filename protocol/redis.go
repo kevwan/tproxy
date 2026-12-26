@@ -9,27 +9,49 @@ import (
 	"github.com/kevwan/tproxy/display"
 )
 
-type redisInterop struct {
-}
+type redisInterop struct{}
 
 func (red *redisInterop) Dump(r io.Reader, source string, id int, quiet bool) {
-	// only parse client send command
-	buf := bufio.NewReader(r)
-	for {
-		// read raw data
-		line, _, _ := buf.ReadLine()
-		lineStr := string(line)
-		if source != "SERVER" && strings.HasPrefix(lineStr, "*") {
-			cmdCount, _ := strconv.Atoi(strings.TrimLeft(lineStr, "*"))
-			var sb strings.Builder
-			for j := 0; j < cmdCount*2; j++ {
-				c, _, _ := buf.ReadLine()
-				if j&1 == 0 { // skip param length
-					continue
-				}
-				sb.WriteString(" " + string(c))
-			}
-			display.PrintlnWithTime(strings.TrimSpace(sb.String()))
+	if quiet || source == ServerSide {
+		_, _ = io.Copy(io.Discard, r)
+		return
+	}
+
+	lines := bufio.NewScanner(r)
+	lines.Buffer(nil, bufferSize)
+	for lines.Scan() {
+		line := lines.Text()
+		if !strings.HasPrefix(line, "*") {
+			continue
 		}
+		count, err := strconv.Atoi(line[1:])
+		if err != nil || count <= 0 {
+			continue
+		}
+
+		var cmd strings.Builder
+		for i := 0; i < count; i++ {
+			// Each command argument has a length line followed by its value.
+			if !lines.Scan() || !lines.Scan() {
+				err := lines.Err()
+				if err == nil {
+					err = io.ErrUnexpectedEOF
+				}
+				display.PrintfWithTime("[%s-%d] redis: %v\n", source, id, err)
+				return
+			}
+			if cmd.Len()+1+len(lines.Bytes()) > bufferSize {
+				display.PrintfWithTime("[%s-%d] redis: command exceeds display limit\n", source, id)
+				return
+			}
+			if i > 0 {
+				cmd.WriteByte(' ')
+			}
+			cmd.Write(lines.Bytes())
+		}
+		display.PrintlnWithTime(cmd.String())
+	}
+	if err := lines.Err(); err != nil {
+		display.PrintfWithTime("[%s-%d] redis: %v\n", source, id, err)
 	}
 }

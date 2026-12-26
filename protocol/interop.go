@@ -12,14 +12,15 @@ const (
 	ServerSide = "SERVER"
 	ClientSide = "CLIENT"
 
-	bufferSize    = 1 << 20
-	grpcProtocol  = "grpc"
-	http2Protocol = "http2"
-	redisProtocol = "redis"
-	mongoProtocol = "mongo"
-	mqttProtocol  = "mqtt"
-	mysqlProtocol = "mysql"
-	textProtocol  = "text"
+	bufferSize      = 1 << 20
+	grpcProtocol    = "grpc"
+	http2Protocol   = "http2"
+	redisProtocol   = "redis"
+	mongoProtocol   = "mongo"
+	mongoDBProtocol = "mongodb"
+	mqttProtocol    = "mqtt"
+	mysqlProtocol   = "mysql"
+	textProtocol    = "text"
 )
 
 var interop defaultInterop
@@ -43,7 +44,7 @@ func CreateInterop(protocol string) Interop {
 		}
 	case redisProtocol:
 		return new(redisInterop)
-	case mongoProtocol:
+	case mongoProtocol, mongoDBProtocol:
 		return new(mongoInterop)
 	case mqttProtocol:
 		return new(mqttInterop)
@@ -64,12 +65,11 @@ func (d defaultInterop) Dump(r io.Reader, source string, id int, quiet bool) {
 			display.PrintfWithTime("from %s [%d]:\n", source, id)
 			fmt.Println(hex.Dump(data[:n]))
 		}
-		if err != nil && err != io.EOF {
-			fmt.Printf("unable to read data %v", err)
-			break
-		}
-		if n == 0 {
-			break
+		if err != nil {
+			if err != io.EOF {
+				fmt.Printf("unable to read data %v", err)
+			}
+			return
 		}
 	}
 }

@@ -6,12 +6,13 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"github.com/fatih/color"
-	"github.com/kevwan/tproxy/display"
 	"io"
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/fatih/color"
+	"github.com/kevwan/tproxy/display"
 )
 
 type mysqlInterop struct{}
@@ -76,7 +77,7 @@ const (
 )
 
 func getPkgType(flag byte) ResponsePkgType {
-	if flag == 0x00 || flag == 0xfe {
+	if flag == 0x00 {
 		return MySQLResponseTypeOK
 	} else if flag == 0xff {
 		return MySQLResponseTypeError
@@ -99,11 +100,20 @@ func readLCInt(buf []byte) ([]byte, uint64, error) {
 		return buf[1:], 0, nil
 	case lcbyte < 0xFB:
 		return buf[1:], uint64(lcbyte), nil
-	case lcbyte == 0xFC: // 0xFC
+	case lcbyte == 0xFC:
+		if len(buf) < 3 {
+			return nil, 0, io.ErrUnexpectedEOF
+		}
 		return buf[3:], uint64(binary.LittleEndian.Uint16(buf[1:3])), nil
-	case lcbyte == 0xFD: // 0xFD
-		return buf[4:], uint64(binary.LittleEndian.Uint32(append(buf[1:4], 0))), nil
-	case lcbyte == 0xFE: // 0xFE
+	case lcbyte == 0xFD:
+		if len(buf) < 4 {
+			return nil, 0, io.ErrUnexpectedEOF
+		}
+		return buf[4:], uint64(buf[1]) | uint64(buf[2])<<8 | uint64(buf[3])<<16, nil
+	case lcbyte == 0xFE:
+		if len(buf) < 9 {
+			return nil, 0, io.ErrUnexpectedEOF
+		}
 		return buf[9:], binary.LittleEndian.Uint64(buf[1:9]), nil
 	default:
 		return nil, 0, errors.New("failed reading length encoded integer")
@@ -129,8 +139,8 @@ func processOkResponse(sequenceId byte, payload []byte) {
 		return
 	}
 
-	if err != nil {
-		display.PrintlnWithTime(color.HiRedString("Failed reading length encoded integer: " + err.Error()))
+	if len(remaining) < 4 {
+		display.PrintlnWithTime("Truncated MySQL OK packet")
 		return
 	}
 
@@ -158,25 +168,30 @@ var sqlStateDescriptions = map[string]string{
 	"42001": "Syntax error in SQL statement.",
 }
 
-func processErrorResponse(sequenceId byte, payload []byte) {
-	errCode := binary.LittleEndian.Uint16(payload[1:3])
-	sqlStateMarker := payload[3]
-	sqlState := string(payload[5:9])
-	sqlStateDescription, ok := sqlStateDescriptions[sqlState[1:]]
-	if !ok {
-		sqlStateDescription = "Unknown SQLSTATE"
+func mysqlErrorFields(payload []byte) (string, string) {
+	if len(payload) >= 9 && payload[3] == '#' {
+		return string(payload[4:9]), string(payload[9:])
 	}
-	errorMessage := string(payload[9:])
+	return "", string(payload[3:])
+}
 
-	display.PrintfWithTime(
-		color.HiYellowString(fmt.Sprintf("[Server -> Client] %d-%s: ErrCode: %d, ErrMsg: %s, SqlState: %s, sqlStateMaker: %v",
-			sequenceId, MySQLResponseTypeError, errCode, errorMessage, sqlStateDescription, sqlStateMarker)),
-	)
+func processErrorResponse(sequenceId byte, payload []byte) {
+	if len(payload) < 3 {
+		display.PrintlnWithTime("Truncated MySQL error packet")
+		return
+	}
+	errCode := binary.LittleEndian.Uint16(payload[1:3])
+	state, message := mysqlErrorFields(payload)
+	description, ok := sqlStateDescriptions[state]
+	if !ok {
+		description = "Unknown SQLSTATE"
+	}
+	display.PrintlnWithTime(color.HiYellowString("[Server -> Client] %d-%s: ErrCode: %d, ErrMsg: %s, SqlState: %s %s",
+		sequenceId, MySQLResponseTypeError, errCode, message, state, description))
 }
 
 func processResultSetResponse(sequenceId byte, payload []byte) {
-	display.PrintfWithTime(fmt.Sprintf("[Server -> Client] %d-%s: \n %s", sequenceId, MySQLResponseTypeResultSet, hexDump(payload)))
-
+	display.PrintfWithTime("[Server -> Client] %d-%s: \n %s", sequenceId, MySQLResponseTypeResultSet, hexDump(payload))
 }
 
 func insertSpace(hexStr string) string {
@@ -230,20 +245,7 @@ func processUnknownResponse(sequenceId byte, payload []byte) {
 	display.PrintlnWithTime(fmt.Sprintf("[Server -> Client] %d-%s:\n%s", sequenceId, MySQLResponseTypeUnknown, hexDump(payload)))
 }
 
-func (mysql *mysqlInterop) dumpServer(r io.Reader, id int, quiet bool, data []byte) {
-	if len(data) < 4 {
-		display.PrintlnWithTime("Invalid packet: insufficient data for header")
-		return
-	}
-
-	sequenceId := data[3]
-	payload := data[4:]
-
-	if len(payload) > maxDecodeResponseBodySize {
-		display.PrintlnWithTime(color.HiRedString(fmt.Sprintf("Packet too large to, just decode %d MB", maxDecodeResponseBodySize/1024/1024)))
-		payload = payload[:maxDecodeResponseBodySize]
-	}
-
+func dumpMySQLServer(sequenceId byte, payload []byte) {
 	switch getPkgType(payload[0]) {
 	case MySQLResponseTypeOK:
 		processOkResponse(sequenceId, payload)
@@ -258,61 +260,70 @@ func (mysql *mysqlInterop) dumpServer(r io.Reader, id int, quiet bool, data []by
 
 }
 
-func (mysql *mysqlInterop) dumpClient(r io.Reader, id int, quiet bool, data []byte) {
-	// parse packet length
-	var (
-		packetLength uint32
-		sequenceId   uint32
-	)
-	reader := bytes.NewReader(data[:4])
-	err := binary.Read(reader, binary.BigEndian, &packetLength)
-	if err != nil {
-		display.PrintfWithTime("Error reading packet length: %v\n", err)
-		return
-	}
-
-	// parse command type
-	commandType := data[4]
-	commandName := comTypeMap[commandType]
-
-	// parse sequence id
-	if len(data) < 6 {
-		sequenceId = 0
-	} else {
-		sequenceId = uint32(data[5])
-	}
-
-	// parse query
-	var query []byte
-	for i := 6; i < len(data); i++ {
-		if data[i] == 0 {
-			break
-		}
-		query = append(query, data[i])
-	}
-
+func dumpMySQLClient(sequenceID byte, payload []byte) {
+	query, _, _ := bytes.Cut(payload[1:], []byte{0})
 	if utf8.Valid(query) {
-		display.PrintlnWithTime(fmt.Sprintf("[Client -> Server] %d-%s: %s", sequenceId, commandName, string(query)))
+		display.PrintfWithTime("[Client -> Server] %d-%s: %s\n", sequenceID, comTypeMap[payload[0]], query)
 	} else {
 		display.PrintlnWithTime(color.HiRedString("Invalid Query %v", query))
 	}
 }
 
-func (mysql *mysqlInterop) Dump(r io.Reader, source string, id int, quiet bool) {
-	buffer := make([]byte, bufferSize)
-	for {
-		n, err := r.Read(buffer)
-		if err != nil && err != io.EOF {
-			display.PrintlnWithTime("Unable to read data: %v", err)
-			break
+// A full-size physical packet continues into the next one. Skip the entire
+// logical message in that case rather than decoding fragments as commands.
+func readMySQLPacket(r io.Reader) (byte, []byte, error) {
+	var header [4]byte
+	for fragmented := false; ; fragmented = true {
+		if _, err := io.ReadFull(r, header[:]); err != nil {
+			if fragmented && err == io.EOF {
+				err = io.ErrUnexpectedEOF
+			}
+			return 0, nil, err
+		}
+		size := int(header[0]) | int(header[1])<<8 | int(header[2])<<16
+		if fragmented || size > maxDecodeResponseBodySize {
+			if _, err := io.CopyN(io.Discard, r, int64(size)); err != nil {
+				if err == io.EOF {
+					err = io.ErrUnexpectedEOF
+				}
+				return 0, nil, err
+			}
+			if size == 0xffffff {
+				continue
+			}
+			return header[3], nil, nil
 		}
 
-		if n > 0 && !quiet {
-			data := buffer[:n]
-			if source == "CLIENT" {
-				mysql.dumpClient(r, id, quiet, data)
+		payload := make([]byte, size)
+		if _, err := io.ReadFull(r, payload); err != nil {
+			if err == io.EOF {
+				err = io.ErrUnexpectedEOF
+			}
+			return 0, nil, err
+		}
+		return header[3], payload, nil
+	}
+}
+
+func (mysql *mysqlInterop) Dump(r io.Reader, source string, id int, quiet bool) {
+	for {
+		seq, payload, err := readMySQLPacket(r)
+		if err != nil {
+			if err != io.EOF && !quiet {
+				display.PrintfWithTime("[%s-%d] MySQL: %v\n", source, id, err)
+			}
+			return
+		}
+		if quiet {
+			continue
+		}
+		if payload == nil {
+			display.PrintfWithTime("[%s-%d] MySQL: skipped message over %d bytes\n", source, id, maxDecodeResponseBodySize)
+		} else if len(payload) > 0 {
+			if source == ClientSide {
+				dumpMySQLClient(seq, payload)
 			} else {
-				mysql.dumpServer(r, id, quiet, data)
+				dumpMySQLServer(seq, payload)
 			}
 		}
 	}

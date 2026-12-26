@@ -32,7 +32,9 @@ type (
 )
 
 func (i *http2Interop) Dump(r io.Reader, source string, id int, quiet bool) {
-	i.readPreface(r, source, id)
+	if source == ClientSide && !i.readPreface(r, source, id) {
+		return
+	}
 
 	data := make([]byte, bufferSize)
 	for {
@@ -65,12 +67,11 @@ func (i *http2Interop) Dump(r io.Reader, source string, id int, quiet bool) {
 
 			display.PrintfWithTime("%s\n\n", strings.TrimSpace(buf.String()))
 		}
-		if err != nil && err != io.EOF {
-			fmt.Printf("unable to read data %v", err)
-			break
-		}
-		if n == 0 {
-			break
+		if err != nil {
+			if err != io.EOF {
+				fmt.Printf("unable to read data %v", err)
+			}
+			return
 		}
 	}
 }
@@ -88,7 +89,7 @@ func (i *http2Interop) explain(b []byte) (string, string, int) {
 	frameLen := http2HeaderLen + int(frame.Length)
 	maxOffset := frameLen
 	if maxOffset > len(b) {
-		maxOffset = len(b)
+		return "http2:truncated frame", "", len(b)
 	}
 
 	switch frame.Type {
@@ -108,6 +109,9 @@ func (i *http2Interop) explain(b []byte) (string, string, int) {
 			return fmt.Sprintf("http2:ping %s", id), "", frameLen
 		}
 	case http2.FrameWindowUpdate:
+		if frame.Length != 4 {
+			return "http2:invalid window_update", "", frameLen
+		}
 		increment := binary.BigEndian.Uint32(b[http2HeaderLen : http2HeaderLen+4])
 		return fmt.Sprintf("http2:window_update window_size_increment:%d", increment), "", frameLen
 	case http2.FrameHeaders:
@@ -145,10 +149,16 @@ func (i *http2Interop) explainHeaders(frame http2.FrameHeader, b []byte) (string
 	var padded int
 	var weight int
 	if frame.Flags&http2.FlagHeadersPadded != 0 {
+		if len(b) == 0 || int(b[0]) >= len(b) {
+			return "http2:invalid padding", nil
+		}
 		padded = int(b[0])
 		b = b[1 : len(b)-padded]
 	}
 	if frame.Flags&http2.FlagHeadersPriority != 0 {
+		if len(b) < 5 {
+			return "http2:invalid priority", nil
+		}
 		b = b[4:]
 		weight = int(b[0])
 		b = b[1:]
@@ -212,15 +222,10 @@ func (i *http2Interop) explainSettings(b []byte) string {
 	return builder.String()
 }
 
-func (i *http2Interop) readPreface(r io.Reader, source string, id int) {
-	if source != ClientSide {
-		return
-	}
-
+func (i *http2Interop) readPreface(r io.Reader, source string, id int) bool {
 	preface := make([]byte, len(http2Preface))
-	n, err := r.Read(preface)
-	if err != nil || n < len(http2Preface) {
-		return
+	if _, err := io.ReadFull(r, preface); err != nil {
+		return false
 	}
 
 	fmt.Println()
@@ -232,4 +237,5 @@ func (i *http2Interop) readPreface(r io.Reader, source string, id int) {
 		color.HiBlueString(")")))
 	builder.WriteString(fmt.Sprint(hex.Dump(preface)))
 	display.PrintlnWithTime(builder.String())
+	return true
 }
