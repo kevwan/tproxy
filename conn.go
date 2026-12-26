@@ -1,10 +1,12 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"strconv"
 	"sync"
 	"time"
@@ -15,10 +17,7 @@ import (
 	"github.com/kevwan/tproxy/protocol"
 )
 
-const (
-	useOfClosedConn = "use of closed network connection"
-	statInterval    = time.Second * 5
-)
+const statInterval = time.Second * 5
 
 var (
 	errClientCanceled = errors.New("client canceled")
@@ -26,59 +25,119 @@ var (
 )
 
 type PairedConnection struct {
-	id       int
-	cliConn  net.Conn
-	svrConn  net.Conn
-	once     sync.Once
-	stopChan chan struct{}
+	id      int
+	cliConn net.Conn
+	svrConn net.Conn
+	once    sync.Once
+	ctx     context.Context
+	cancel  context.CancelFunc
 }
 
 func NewPairedConnection(id int, cliConn net.Conn) *PairedConnection {
+	ctx, cancel := context.WithCancel(context.Background())
 	return &PairedConnection{
-		id:       id,
-		cliConn:  cliConn,
-		stopChan: make(chan struct{}),
+		id:      id,
+		cliConn: cliConn,
+		ctx:     ctx,
+		cancel:  cancel,
 	}
 }
 
-func (c *PairedConnection) copyData(dst io.Writer, src io.Reader, tag string) {
-	_, e := io.Copy(dst, src)
-	if e != nil {
-		netOpError, ok := e.(*net.OpError)
-		if ok && netOpError.Err.Error() != useOfClosedConn {
-			reason := netOpError.Unwrap().Error()
-			display.PrintlnWithTime(color.HiRedString("[%d] %s error, %s", c.id, tag, reason))
+// Each direction starts with one second of credit. Limit reads so even a
+// low rate can forward the first burst without waiting for a full copy buffer.
+type pacedReader struct {
+	src    io.Reader
+	bucket *ratelimit.Bucket
+	ctx    context.Context
+}
+
+func (r *pacedReader) Read(p []byte) (int, error) {
+	if r.ctx.Err() != nil {
+		return 0, errClientCanceled
+	}
+	if int64(len(p)) > r.bucket.Capacity() {
+		p = p[:r.bucket.Capacity()]
+	}
+	n, err := r.src.Read(p)
+	if wait := r.bucket.Take(int64(n)); wait > 0 {
+		timer := time.NewTimer(wait)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+		case <-r.ctx.Done():
+			return 0, errClientCanceled
 		}
 	}
+	return n, err
 }
 
-func (c *PairedConnection) copyDataWithRateLimit(dst io.Writer, src io.Reader, tag string, limit int64) {
+// The network write determines forwarding success. A parser may stop
+// observing at any point without interrupting the connection.
+type mirrorWriter struct {
+	dst  io.Writer
+	pipe *io.PipeWriter
+	ctx  context.Context
+}
+
+func (w *mirrorWriter) Write(p []byte) (int, error) {
+	n, err := w.dst.Write(p)
+	if err == nil && n > 0 && w.pipe != nil {
+		if _, mirrorErr := w.pipe.Write(p[:n]); mirrorErr != nil {
+			if w.ctx.Err() != nil {
+				return n, errClientCanceled
+			}
+			w.pipe = nil
+		}
+	}
+	return n, err
+}
+
+func (c *PairedConnection) copyData(dst io.Writer, src io.Reader, tag string, limit int64, create func(string) protocol.Interop) error {
 	if limit > 0 {
-		bucket := ratelimit.NewBucket(time.Second, limit)
-		src = ratelimit.Reader(src, bucket)
+		src = &pacedReader{src: src, bucket: ratelimit.NewBucketWithRate(float64(limit), limit), ctx: c.ctx}
 	}
 
-	c.copyData(dst, src, tag)
+	if !settings.Quiet {
+		parser := create(settings.Protocol)
+		r, w := io.Pipe()
+		// Closing sockets alone cannot unblock a write to a stalled parser.
+		detach := context.AfterFunc(c.ctx, func() { r.Close() })
+		defer detach()
+		go func() {
+			defer r.Close()
+			parser.Dump(r, tag, c.id, false)
+		}()
+		defer w.Close()
+		dst = &mirrorWriter{dst: dst, pipe: w, ctx: c.ctx}
+	}
+
+	_, err := io.Copy(dst, src)
+	if err == nil && c.ctx.Err() != nil {
+		return errClientCanceled
+	}
+	return err
 }
 
-func (c *PairedConnection) handleClientMessage() {
-	// client closed also trigger server close.
-	defer c.stop()
-
-	r, w := io.Pipe()
-	tee := io.MultiWriter(c.svrConn, w)
-	go protocol.CreateInterop(settings.Protocol).Dump(r, protocol.ClientSide, c.id, settings.Quiet)
-	c.copyDataWithRateLimit(tee, c.cliConn, protocol.ClientSide, settings.UpLimit)
-}
-
-func (c *PairedConnection) handleServerMessage() {
-	// server closed also trigger client close.
-	defer c.stop()
-
-	r, w := io.Pipe()
-	tee := io.MultiWriter(newDelayedWriter(c.cliConn, settings.Delay, c.stopChan), w)
-	go protocol.CreateInterop(settings.Protocol).Dump(r, protocol.ServerSide, c.id, settings.Quiet)
-	c.copyDataWithRateLimit(tee, c.svrConn, protocol.ServerSide, settings.DownLimit)
+func (c *PairedConnection) forward(dst, src net.Conn, tag string, limit int64) {
+	var writer io.Writer = dst
+	if tag == protocol.ServerSide && settings.Delay > 0 {
+		writer = newDelayedWriter(dst, settings.Delay, c.ctx.Done())
+	}
+	err := c.copyData(writer, src, tag, limit, protocol.CreateInterop)
+	if err == nil {
+		// A clean EOF finishes only this direction. The peer may still reply.
+		if half, ok := dst.(interface{ CloseWrite() error }); ok {
+			err = half.CloseWrite()
+		} else {
+			c.stop()
+		}
+	}
+	if err != nil {
+		if !errors.Is(err, net.ErrClosed) && !errors.Is(err, errClientCanceled) {
+			display.PrintlnWithTime(color.HiRedString("[%d] %s error, %v", c.id, tag, err))
+		}
+		c.stop()
+	}
 }
 
 func (c *PairedConnection) process() {
@@ -94,15 +153,16 @@ func (c *PairedConnection) process() {
 
 	stat.AddConn(strconv.Itoa(c.id), conn.(*net.TCPConn))
 	c.svrConn = conn
-	go c.handleServerMessage()
-
-	c.handleClientMessage()
+	defer stat.DelConn(strconv.Itoa(c.id))
+	var wg sync.WaitGroup
+	wg.Go(func() { c.forward(c.cliConn, c.svrConn, protocol.ServerSide, settings.DownLimit) })
+	c.forward(c.svrConn, c.cliConn, protocol.ClientSide, settings.UpLimit)
+	wg.Wait()
 }
 
 func (c *PairedConnection) stop() {
 	c.once.Do(func() {
-		close(c.stopChan)
-		stat.DelConn(strconv.Itoa(c.id))
+		c.cancel()
 
 		if c.cliConn != nil {
 			display.PrintlnWithTime(color.HiBlueString("[%d] Client connection closed", c.id))
@@ -115,11 +175,20 @@ func (c *PairedConnection) stop() {
 	})
 }
 
+func listenAddress(host string, port int) string {
+	if len(host) > 2 && host[0] == '[' && host[len(host)-1] == ']' {
+		if addr, err := netip.ParseAddr(host[1 : len(host)-1]); err == nil && addr.Is6() {
+			host = host[1 : len(host)-1]
+		}
+	}
+	return net.JoinHostPort(host, strconv.Itoa(port))
+}
+
 func startListener() error {
 	stat = NewStater(NewConnCounter(), NewStatPrinter(statInterval))
 	go stat.Start()
 
-	conn, err := net.Listen("tcp", fmt.Sprintf("%s:%d", settings.LocalHost, settings.LocalPort))
+	conn, err := net.Listen("tcp", listenAddress(settings.LocalHost, settings.LocalPort))
 	if err != nil {
 		return fmt.Errorf("failed to start listener: %w", err)
 	}

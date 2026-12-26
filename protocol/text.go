@@ -19,12 +19,11 @@ func (op *textInterop) Dump(r io.Reader, source string, id int, quiet bool) {
 			display.PrintfWithTime(color.HiYellowString("from %s [%d]:\n", source, id))
 			fmt.Println(string(data[:n]))
 		}
-		if err != nil && err != io.EOF {
-			fmt.Printf("unable to read data %v", err)
-			break
-		}
-		if n == 0 {
-			break
+		if err != nil {
+			if err != io.EOF {
+				fmt.Printf("unable to read data %v", err)
+			}
+			return
 		}
 	}
 }

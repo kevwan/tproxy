@@ -43,7 +43,7 @@ func CreateInterop(protocol string) Interop {
 		}
 	case redisProtocol:
 		return new(redisInterop)
-	case mongoProtocol:
+	case mongoProtocol, "mongodb":
 		return new(mongoInterop)
 	case mqttProtocol:
 		return new(mqttInterop)
@@ -64,12 +64,11 @@ func (d defaultInterop) Dump(r io.Reader, source string, id int, quiet bool) {
 			display.PrintfWithTime("from %s [%d]:\n", source, id)
 			fmt.Println(hex.Dump(data[:n]))
 		}
-		if err != nil && err != io.EOF {
-			fmt.Printf("unable to read data %v", err)
-			break
-		}
-		if n == 0 {
-			break
+		if err != nil {
+			if err != io.EOF {
+				fmt.Printf("unable to read data %v", err)
+			}
+			return
 		}
 	}
 }

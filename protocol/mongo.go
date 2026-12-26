@@ -10,6 +10,7 @@ import (
 	"github.com/fatih/color"
 	"github.com/kevwan/tproxy/display"
 	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/x/bsonx/bsoncore"
 )
 
 const (
@@ -30,34 +31,39 @@ type mongoInterop struct {
 }
 
 type packet struct {
-	IsClientFlow  bool // client->server
-	MessageLength int
-	OpCode        int // request type
-	Payload       io.Reader
+	OpCode  int // request type
+	Payload []byte
 }
 
 func (mongo *mongoInterop) Dump(r io.Reader, source string, id int, quiet bool) {
-	var pk *packet
+	if quiet || source != ClientSide {
+		_, _ = io.Copy(io.Discard, r)
+		return
+	}
 	for {
-		pk = newPacket(source, r)
-		if pk == nil {
+		pk, err := parsePacket(r)
+		if err != nil {
+			if err != io.EOF {
+				display.PrintfWithTime("[%s-%d] MongoDB: %v\n", source, id, err)
+			}
 			return
 		}
-		if pk.IsClientFlow {
-			resolveClientPacket(pk)
+		if err := resolveClientPacket(pk); err != nil {
+			display.PrintfWithTime("[%s-%d] MongoDB: %v\n", source, id, err)
 		}
 	}
 }
 
-func resolveClientPacket(pk *packet) {
+func resolveClientPacket(pk *packet) error {
+	r := mongoReader{data: pk.Payload}
 	var msg string
 	switch pk.OpCode {
 	case OpUpdate:
-		_ = readInt32(pk.Payload)
-		fullCollectionName := readString(pk.Payload)
-		_ = readInt32(pk.Payload)
-		selector := readBson2Json(pk.Payload)
-		update := readBson2Json(pk.Payload)
+		_ = r.int32()
+		fullCollectionName := r.cstring()
+		_ = r.int32()
+		selector := r.document()
+		update := r.document()
 
 		msg = fmt.Sprintf(" [Update] [coll:%s] %v %v",
 			fullCollectionName,
@@ -66,9 +72,9 @@ func resolveClientPacket(pk *packet) {
 		)
 
 	case OpInsert:
-		_ = readInt32(pk.Payload)
-		fullCollectionName := readString(pk.Payload)
-		command := readBson2Json(pk.Payload)
+		_ = r.int32()
+		fullCollectionName := r.cstring()
+		command := r.document()
 
 		msg = fmt.Sprintf(" [Insert] [coll:%s] %v",
 			fullCollectionName,
@@ -76,13 +82,13 @@ func resolveClientPacket(pk *packet) {
 		)
 
 	case OpQuery:
-		_ = readInt32(pk.Payload)
-		fullCollectionName := readString(pk.Payload)
-		_ = readInt32(pk.Payload)
-		_ = readInt32(pk.Payload)
+		_ = r.int32()
+		fullCollectionName := r.cstring()
+		_ = r.int32()
+		_ = r.int32()
 
-		command := readBson2Json(pk.Payload)
-		selector := readBson2Json(pk.Payload)
+		command := r.document()
+		selector := r.optionalDocument()
 
 		msg = fmt.Sprintf(" [Query] [coll:%s] %v %v",
 			fullCollectionName,
@@ -91,13 +97,13 @@ func resolveClientPacket(pk *packet) {
 		)
 
 	case OpCommand:
-		database := readString(pk.Payload)
-		commandName := readString(pk.Payload)
-		metaData := readBson2Json(pk.Payload)
-		commandArgs := readBson2Json(pk.Payload)
-		inputDocs := readBson2Json(pk.Payload)
+		database := r.cstring()
+		commandName := r.cstring()
+		metaData := r.document()
+		commandArgs := r.document()
+		inputDocs := r.optionalDocument()
 
-		msg = fmt.Sprintf(" [Commend] [DB:%s] [Cmd:%s] %v %v %v",
+		msg = fmt.Sprintf(" [Command] [DB:%s] [Cmd:%s] %v %v %v",
 			database,
 			commandName,
 			metaData,
@@ -106,10 +112,10 @@ func resolveClientPacket(pk *packet) {
 		)
 
 	case OpGetMore:
-		_ = readInt32(pk.Payload)
-		fullCollectionName := readString(pk.Payload)
-		numberToReturn := readInt32(pk.Payload)
-		cursorId := readInt64(pk.Payload)
+		_ = r.int32()
+		fullCollectionName := r.cstring()
+		numberToReturn := r.int32()
+		cursorId := r.int64()
 
 		msg = fmt.Sprintf(" [Query more] [coll:%s] [num of reply:%v] [cursor:%v]",
 			fullCollectionName,
@@ -118,144 +124,160 @@ func resolveClientPacket(pk *packet) {
 		)
 
 	case OpDelete:
-		_ = readInt32(pk.Payload)
-		fullCollectionName := readString(pk.Payload)
-		_ = readInt32(pk.Payload)
-		selector := readBson2Json(pk.Payload)
+		_ = r.int32()
+		fullCollectionName := r.cstring()
+		_ = r.int32()
+		selector := r.document()
 
 		msg = fmt.Sprintf(" [Delete] [coll:%s] %v",
 			fullCollectionName,
 			selector,
 		)
 
-	case OpMsg:
-		return
 	default:
-		return
-	}
-
-	display.PrintlnWithTime(getDirectionStr(true) + msg)
-}
-
-func newPacket(source string, r io.Reader) *packet {
-	// read pk
-	var pk *packet
-	var err error
-	pk, err = parsePacket(r)
-
-	// stream close
-	if err == io.EOF {
-		display.PrintlnWithTime(" close")
-		return nil
-	} else if err != nil {
-		display.PrintlnWithTime("ERR : Unknown stream", ":", err)
 		return nil
 	}
-
-	// set flow direction
-	if source == "SERVER" {
-		pk.IsClientFlow = false
-	} else {
-		pk.IsClientFlow = true
+	if r.err != nil {
+		return r.err
 	}
-
-	return pk
+	display.PrintlnWithTime(color.HiBlueString("| cli -> ser |") + msg)
+	return nil
 }
+
+const (
+	maxMongoMessage  = 48_000_000
+	maxMongoDocument = 16 << 20
+)
 
 func parsePacket(r io.Reader) (*packet, error) {
-	var buf bytes.Buffer
-	p := &packet{}
-
-	// header
-	header := make([]byte, 16)
-	if _, err := io.ReadFull(r, header); err != nil {
+	var header [16]byte
+	if _, err := io.ReadFull(r, header[:]); err != nil {
 		return nil, err
 	}
-
-	// message length
-	payloadLen := binary.LittleEndian.Uint32(header[0:4]) - 16
-	p.MessageLength = int(payloadLen)
-
-	// OpCode
-	p.OpCode = int(binary.LittleEndian.Uint32(header[12:]))
-
-	if p.MessageLength != 0 {
-		io.CopyN(&buf, r, int64(payloadLen))
+	length := binary.LittleEndian.Uint32(header[:])
+	if length < 16 || length > maxMongoMessage {
+		return nil, fmt.Errorf("invalid message length %d", length)
 	}
-
-	p.Payload = bytes.NewReader(buf.Bytes())
-
-	return p, nil
-}
-
-func getDirectionStr(isClient bool) string {
-	var msg string
-	if isClient {
-		msg += "| cli -> ser |"
-	} else {
-		msg += "| ser -> cli |"
-	}
-	return color.HiBlueString("%s", msg)
-}
-
-func readInt32(r io.Reader) (n int32) {
-	binary.Read(r, binary.LittleEndian, &n)
-	return
-}
-
-func readInt64(r io.Reader) int64 {
-	var n int64
-	binary.Read(r, binary.LittleEndian, &n)
-	return n
-}
-
-func readString(r io.Reader) string {
-	var result []byte
-	var b = make([]byte, 1)
-	for {
-
-		_, err := r.Read(b)
-
-		if err != nil {
-			panic(err)
+	var body bytes.Buffer
+	if _, err := io.CopyN(&body, r, int64(length)-16); err != nil {
+		if err == io.EOF {
+			err = io.ErrUnexpectedEOF
 		}
-
-		if b[0] == '\x00' {
-			break
-		}
-
-		result = append(result, b[0])
+		return nil, err
 	}
-
-	return string(result)
+	return &packet{OpCode: int(binary.LittleEndian.Uint32(header[12:])), Payload: body.Bytes()}, nil
 }
 
-func readBson2Json(r io.Reader) string {
-	// read len
-	docLen := readInt32(r)
-	if docLen == 0 {
+// The first invalid field stops all subsequent reads within this packet.
+type mongoReader struct {
+	data []byte
+	err  error
+}
+
+func (r *mongoReader) take(n int) []byte {
+	if r.err != nil {
+		return nil
+	}
+	if n < 0 || n > len(r.data) {
+		r.err = io.ErrUnexpectedEOF
+		return nil
+	}
+	b := r.data[:n]
+	r.data = r.data[n:]
+	return b
+}
+
+func (r *mongoReader) int32() int32 {
+	b := r.take(4)
+	if b == nil {
+		return 0
+	}
+	return int32(binary.LittleEndian.Uint32(b))
+}
+
+func (r *mongoReader) int64() int64 {
+	b := r.take(8)
+	if b == nil {
+		return 0
+	}
+	return int64(binary.LittleEndian.Uint64(b))
+}
+
+func (r *mongoReader) cstring() string {
+	if r.err != nil {
 		return ""
 	}
-
-	// document []byte
-	docBytes := make([]byte, int(docLen))
-	binary.LittleEndian.PutUint32(docBytes, uint32(docLen))
-	if _, err := io.ReadFull(r, docBytes[4:]); err != nil {
-		panic(err)
+	n := bytes.IndexByte(r.data, 0)
+	if n < 0 {
+		r.err = io.ErrUnexpectedEOF
+		return ""
 	}
+	return string(r.take(n + 1)[:n])
+}
 
-	// resolve document
-	var bsn bson.M
-	err := bson.Unmarshal(docBytes, &bsn)
-	if err != nil {
-		panic(err)
+func (r *mongoReader) optionalDocument() string {
+	if len(r.data) == 0 {
+		return ""
 	}
+	return r.document()
+}
 
-	// format to Json
-	b, err := json.Marshal(bsn)
-	if err != nil {
-		return fmt.Sprintf("{\"error\":%q}", err.Error())
+func (r *mongoReader) document() string {
+	if r.err != nil {
+		return ""
 	}
-
+	if len(r.data) < 4 {
+		r.err = io.ErrUnexpectedEOF
+		return ""
+	}
+	n := binary.LittleEndian.Uint32(r.data)
+	if n < 5 || n > maxMongoDocument {
+		r.err = fmt.Errorf("invalid BSON length %d", n)
+		return ""
+	}
+	doc := r.take(int(n))
+	if r.err != nil {
+		return ""
+	}
+	if !validBSONDepth(doc, 100) {
+		r.err = fmt.Errorf("malformed or excessively nested BSON document")
+		return ""
+	}
+	var value bson.M
+	if r.err = bson.Unmarshal(doc, &value); r.err != nil {
+		return ""
+	}
+	b, err := json.Marshal(value)
+	r.err = err
 	return string(b)
+}
+
+// Check nested containers before the driver recursively unmarshals them.
+func validBSONDepth(doc []byte, remaining int) bool {
+	if remaining == 0 || len(doc) < 5 || doc[len(doc)-1] != 0 {
+		return false
+	}
+	for fields := doc[4 : len(doc)-1]; len(fields) > 0; {
+		typ, _, data, ok := bsoncore.ReadHeader(fields)
+		if !ok {
+			return false
+		}
+		value, rest, ok := bsoncore.ReadValue(data, typ)
+		if !ok {
+			return false
+		}
+		fields = rest
+		switch typ {
+		case bsoncore.TypeEmbeddedDocument, bsoncore.TypeArray:
+			if !validBSONDepth(value.Data, remaining-1) {
+				return false
+			}
+		case bsoncore.TypeCodeWithScope:
+			_, scope, _, ok := bsoncore.ReadCodeWithScope(value.Data)
+			if !ok || !validBSONDepth(scope, remaining-1) {
+				return false
+			}
+		}
+	}
+	return true
 }
